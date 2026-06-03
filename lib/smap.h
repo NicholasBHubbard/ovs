@@ -63,35 +63,6 @@ struct smap_node {
                         SMAP_FOR_EACH_SAFE_SHORT,                             \
                         3, __VA_ARGS__)
 
-/* Initializer for an immutable struct smap 'SMAP' that contains one or two
- * key-value pairs, e.g.
- *
- *     const struct smap smap1 = SMAP_CONST1(&smap, "key", "value");
- *     const struct smap smap2 = SMAP_CONST2(&smap, "key1", "value1",
- *                                           "key2", "value2");
- *
- * An smap initialized this way must not be modified or destroyed.
- *
- * The 'KEY', 'K1', 'K2' arguments are evaluated multiple times.
- */
-#define SMAP_CONST1(SMAP, KEY, VALUE) (const struct smap) { \
-            HMAP_CONST(&(SMAP)->map, 1, SMAP_NODE(KEY, VALUE, NULL)) \
-        }
-#define SMAP_CONST2(SMAP, K1, V1, K2, V2) (const struct smap) {     \
-            HMAP_CONST(&(SMAP)->map, 2,                             \
-                       SMAP_NODE(K1, V1, SMAP_NODE(K2, V2, NULL)))  \
-        }
-#define SMAP_NODE(KEY, VALUE, NEXT)             \
-        &(struct smap_node) {                   \
-            .node = {                           \
-                .hash = hash_string(KEY, 0),    \
-                .next = (NEXT),                 \
-            },                                  \
-            .key = CONST_CAST(char *, KEY),     \
-            .value = CONST_CAST(char *, VALUE), \
-        }.node
-
-
 void smap_init(struct smap *);
 void smap_destroy(struct smap *);
 

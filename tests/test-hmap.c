@@ -35,12 +35,37 @@ struct element {
 
 typedef size_t hash_func(int value);
 
+static size_t macro_hmap_calls;
+static size_t macro_shard_calls;
+static size_t macro_shard_count_calls;
+
 static int
 compare_ints(const void *a_, const void *b_)
 {
     const int *a = a_;
     const int *b = b_;
     return *a < *b ? -1 : *a > *b;
+}
+
+static struct hmap *
+macro_hmap_arg(struct hmap *hmap)
+{
+    macro_hmap_calls++;
+    return hmap;
+}
+
+static size_t
+macro_shard_arg(size_t shard)
+{
+    macro_shard_calls++;
+    return shard;
+}
+
+static size_t
+macro_shard_count_arg(size_t shard_count)
+{
+    macro_shard_count_calls++;
+    return shard_count;
 }
 
 /* Verifies that 'hmap' contains exactly the 'n' values in 'values'. */
@@ -91,6 +116,40 @@ check_hmap(struct hmap *hmap, const int values[], size_t n,
     assert(hmap_count(hmap) == n);
 }
 
+/* Verifies that shard iteration visits exactly the 'n' values in 'values'. */
+static void
+check_hmap_shards(struct hmap *hmap, const int values[], size_t n,
+                  size_t shard_count)
+{
+    int *sort_values, *hmap_values;
+    struct element *e;
+    size_t i, shard;
+
+    sort_values = xmalloc(sizeof *sort_values * n);
+    hmap_values = xmalloc(sizeof *hmap_values * n);
+
+    i = 0;
+    for (shard = 0; shard < shard_count; shard++) {
+        HMAP_FOR_EACH_SHARD (e, node, hmap, shard, shard_count) {
+            assert(i < n);
+            hmap_values[i++] = e->value;
+        }
+        assert(e == NULL);
+    }
+    assert(i == n);
+
+    memcpy(sort_values, values, sizeof *sort_values * n);
+    qsort(sort_values, n, sizeof *sort_values, compare_ints);
+    qsort(hmap_values, n, sizeof *hmap_values, compare_ints);
+
+    for (i = 0; i < n; i++) {
+        assert(sort_values[i] == hmap_values[i]);
+    }
+
+    free(hmap_values);
+    free(sort_values);
+}
+
 /* Puts the 'n' values in 'values' into 'elements', and then puts those
  * elements into 'hmap'. */
 static void
@@ -127,7 +186,7 @@ print_hmap(const char *name, struct hmap *hmap)
 
     printf("%s:", name);
     HMAP_FOR_EACH (e, node, hmap) {
-        printf(" %d(%"PRIuSIZE")", e->value, e->node.hash & hmap->mask);
+        printf(" %d(%"PRIuSIZE")", e->value, hmap_node_hash(&e->node));
     }
     printf("\n");
 }
@@ -355,6 +414,77 @@ test_hmap_for_each_pop(hash_func *hash)
     }
 }
 
+/* Tests that HMAP_FOR_EACH_SHARD partitions read-only iteration. */
+static void
+test_hmap_for_each_shard(hash_func *hash)
+{
+    enum { N_ELEMS = 96 };
+
+    struct element elements[N_ELEMS];
+    int values[N_ELEMS];
+    struct hmap hmap;
+    struct element *e;
+    size_t init_count, iter_count;
+    size_t n_remaining;
+    size_t i, j;
+
+    make_hmap(&hmap, elements, values, N_ELEMS, hash);
+    check_hmap_shards(&hmap, values, N_ELEMS, 1);
+    check_hmap_shards(&hmap, values, N_ELEMS, 2);
+    check_hmap_shards(&hmap, values, N_ELEMS, 5);
+    check_hmap_shards(&hmap, values, N_ELEMS, N_ELEMS * 2);
+
+    n_remaining = N_ELEMS;
+    for (i = 0; i < N_ELEMS; i += 7) {
+        hmap_remove(&hmap, &elements[i].node);
+        for (j = 0; ; j++) {
+            assert(j < n_remaining);
+            if (values[j] == elements[i].value) {
+                values[j] = values[--n_remaining];
+                break;
+            }
+        }
+    }
+    check_hmap_shards(&hmap, values, n_remaining, 3);
+    check_hmap_shards(&hmap, values, n_remaining, 17);
+
+    init_count = 0;
+    iter_count = 0;
+    HMAP_FOR_EACH_SHARD_INIT (e, node, &hmap, 0, 1, init_count++) {
+        iter_count++;
+    }
+    assert(e == NULL);
+    assert(init_count == 1);
+    assert(iter_count == n_remaining);
+
+    macro_hmap_calls = 0;
+    macro_shard_calls = 0;
+    macro_shard_count_calls = 0;
+    iter_count = 0;
+    HMAP_FOR_EACH_SHARD (e, node, macro_hmap_arg(&hmap),
+                         macro_shard_arg(0), macro_shard_count_arg(1)) {
+        iter_count++;
+    }
+    assert(e == NULL);
+    assert(iter_count == n_remaining);
+    assert(macro_hmap_calls == 1);
+    assert(macro_shard_calls == 1);
+    assert(macro_shard_count_calls == 1);
+
+    hmap_destroy(&hmap);
+
+    hmap_init(&hmap);
+    hmap_reserve(&hmap, DSHMAP_SMALL_THRESHOLD + N_ELEMS);
+    for (i = 0; i < N_ELEMS; i++) {
+        elements[i].value = i;
+        hmap_insert(&hmap, &elements[i].node, hash(elements[i].value));
+        values[i] = i;
+    }
+    check_hmap_shards(&hmap, values, N_ELEMS, 4);
+    check_hmap_shards(&hmap, values, N_ELEMS, 19);
+    hmap_destroy(&hmap);
+}
+
 static void
 run_test(void (*function)(hash_func *))
 {
@@ -375,6 +505,7 @@ test_hmap_main(int argc OVS_UNUSED, char *argv[] OVS_UNUSED)
     run_test(test_hmap_for_each_safe);
     run_test(test_hmap_reserve_shrink);
     run_test(test_hmap_for_each_pop);
+    run_test(test_hmap_for_each_shard);
     printf("\n");
 }
 
